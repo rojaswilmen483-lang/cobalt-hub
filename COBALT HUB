@@ -1,0 +1,613 @@
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local CollectionService = game:GetService("CollectionService")
+local RunService = game:GetService("RunService")
+
+-- Cleanup existing GUI from both CoreGui and PlayerGui
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local existing = PlayerGui:FindFirstChild("CobaltHub")
+if existing then existing:Destroy() end
+
+local CoreGui = game:GetService("CoreGui")
+local existingCore = CoreGui:FindFirstChild("CobaltHub")
+if existingCore then existingCore:Destroy() end
+
+-- Require controllers & utilities
+local CombatController = require(game.ReplicatedStorage.Files.Client.Controllers.CombatController)
+local CharacterController = require(game.ReplicatedStorage.Files.Client.Controllers.CharacterController)
+
+-- Extract Combat upvalues
+local startUVs = debug.getupvalues(CombatController.Start)
+local currentM1Index = startUVs[14]
+
+local upvalues = debug.getupvalues(CombatController.UseM1)
+local u3 = upvalues[1]
+local u3_upvalues = debug.getupvalues(u3)
+
+local u52 = u3_upvalues[6] -- Token
+local u4 = u3_upvalues[7] -- SendM1Update
+local u5 = u3_upvalues[8] -- UseM1
+
+local function getNextM1Index()
+    local currentStartUVs = debug.getupvalues(CombatController.Start)
+    local index = currentStartUVs[14] + 1
+    debug.setupvalue(CombatController.Start, 14, index)
+    return index
+end
+
+-- Extract Walkspeed upvalues dynamically
+local u1_index, u2_index
+local baseSpeed = game:GetService("StarterPlayer").CharacterWalkSpeed
+local target_u1 = baseSpeed * 1.5
+local target_u2 = baseSpeed * 1.1
+local uvs = debug.getupvalues(CharacterController.Start)
+
+-- Robust resolution by finding StarterPlayer service relative position
+local starterPlayerIndex = nil
+for i, v in ipairs(uvs) do
+    if typeof(v) == "Instance" and v:IsA("StarterPlayer") then
+        starterPlayerIndex = i
+        break
+    end
+end
+
+if starterPlayerIndex then
+    local v2 = uvs[starterPlayerIndex - 2]
+    local v1 = uvs[starterPlayerIndex - 1]
+    if type(v2) == "number" and type(v1) == "number" then
+        u2_index = starterPlayerIndex - 2
+        u1_index = starterPlayerIndex - 1
+    end
+end
+
+-- Fallback to numeric value matching if relative check fails
+if not u1_index or not u2_index then
+    for i, v in ipairs(uvs) do
+        if type(v) == "number" then
+            if math.abs(v - target_u1) < 0.01 then
+                u1_index = i
+            elseif math.abs(v - target_u2) < 0.01 then
+                u2_index = i
+            end
+        end
+    end
+end
+
+-- Hack states
+local KillAuraActive = false
+local KillAuraRange = 150
+local KillAuraDelay = 0.05
+local KillAuraHits = 1
+local SpeedBoostActive = false
+local TargetSpeed = 32
+local InfiniteJumpActive = false
+
+-- Set Walkspeed helper
+local function updateWalkspeedState()
+    local char = LocalPlayer.Character
+    local humanoid = char and char:FindFirstChild("Humanoid")
+    if SpeedBoostActive then
+        game:GetService("StarterPlayer").CharacterWalkSpeed = TargetSpeed
+        if humanoid then humanoid.WalkSpeed = TargetSpeed end
+        if u1_index and u2_index then
+            debug.setupvalue(CharacterController.Start, u1_index, TargetSpeed)
+            debug.setupvalue(CharacterController.Start, u2_index, TargetSpeed)
+        end
+    else
+        game:GetService("StarterPlayer").CharacterWalkSpeed = baseSpeed
+        if humanoid then humanoid.WalkSpeed = baseSpeed end
+        if u1_index and u2_index then
+            debug.setupvalue(CharacterController.Start, u1_index, target_u1)
+            debug.setupvalue(CharacterController.Start, u2_index, target_u2)
+        end
+    end
+end
+
+-- Attack targets helper (hits all targets in one network tick)
+local function attackTargets(targetsList)
+    if #targetsList == 0 then return end
+    
+    local nextIndex = getNextM1Index()
+    local serverTime = workspace:GetServerTimeNow()
+    
+    -- Send UseM1 swing containing all targets
+    local useM1Buffer = buffer.create(#targetsList * 4 + 10 + string.len(u52) + 4)
+    buffer.writef64(useM1Buffer, 0, serverTime)
+    buffer.writeu16(useM1Buffer, 8, #targetsList)
+    local offset = 10
+    for _, char in ipairs(targetsList) do
+        local tid = char:GetAttribute("Id") or 0
+        buffer.writeu32(useM1Buffer, offset, tid)
+        offset = offset + 4
+    end
+    buffer.writestring(useM1Buffer, offset, u52)
+    buffer.writeu32(useM1Buffer, offset + #u52, nextIndex)
+    u5:Fire(buffer.tostring(useM1Buffer))
+    
+    -- Send SendM1Update hit for each target
+    for _, char in ipairs(targetsList) do
+        local tid = char:GetAttribute("Id") or 0
+        local hitBuffer = buffer.create(#u52 + 8)
+        buffer.writeu32(hitBuffer, 0, nextIndex)
+        buffer.writeu32(hitBuffer, 4, tid)
+        buffer.writestring(hitBuffer, 8, u52)
+        u4:Fire(buffer.tostring(hitBuffer))
+    end
+end
+
+-- Create GUI Screen under PlayerGui to bypass capability check issues
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "CobaltHub"
+ScreenGui.Parent = PlayerGui
+ScreenGui.ResetOnSpawn = false
+
+-- Main Frame
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainFrame"
+MainFrame.Size = UDim2.new(0, 350, 0, 480)
+MainFrame.Position = UDim2.new(0.5, -175, 0.5, -240)
+MainFrame.BackgroundColor3 = Color3.fromRGB(15, 15, 20)
+MainFrame.BorderSizePixel = 0
+MainFrame.Parent = ScreenGui
+
+local MainCorner = Instance.new("UICorner")
+MainCorner.CornerRadius = UDim.new(0, 10)
+MainCorner.Parent = MainFrame
+
+-- Header
+local Header = Instance.new("Frame")
+Header.Name = "Header"
+Header.Size = UDim2.new(1, 0, 0, 45)
+Header.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+Header.BorderSizePixel = 0
+Header.Parent = MainFrame
+
+local HeaderCorner = Instance.new("UICorner")
+HeaderCorner.CornerRadius = UDim.new(0, 10)
+HeaderCorner.Parent = Header
+
+local HeaderPatch = Instance.new("Frame")
+HeaderPatch.Name = "HeaderPatch"
+HeaderPatch.Size = UDim2.new(1, 0, 0, 10)
+HeaderPatch.Position = UDim2.new(0, 0, 1, -10)
+HeaderPatch.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+HeaderPatch.BorderSizePixel = 0
+HeaderPatch.Parent = Header
+
+-- Title
+local Title = Instance.new("TextLabel")
+Title.Name = "Title"
+Title.Size = UDim2.new(1, -20, 1, 0)
+Title.Position = UDim2.new(0, 10, 0, 0)
+Title.BackgroundTransparency = 1
+Title.Text = "COBALT HUB  //  FIXED OP V3"
+Title.TextColor3 = Color3.fromRGB(255, 255, 255)
+Title.TextSize = 16
+Title.Font = Enum.Font.GothamBold
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Parent = Header
+
+-- Toggle Visibility Keybind (RightControl / Insert)
+UserInputService.InputBegan:Connect(function(input, processed)
+    if not processed and (input.KeyCode == Enum.KeyCode.RightControl or input.KeyCode == Enum.KeyCode.Insert) then
+        MainFrame.Visible = not MainFrame.Visible
+    end
+end)
+
+-- Dragging functionality
+local dragging, dragInput, dragStart, startPos
+local function updateDrag(input)
+    local delta = input.Position - dragStart
+    MainFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+end
+Header.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = MainFrame.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                dragging = false
+            end
+        end)
+    end
+end)
+Header.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+        dragInput = input
+    end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if input == dragInput and dragging then
+        updateDrag(input)
+    end
+end)
+
+-- Scrollable Content Frame to prevent overflow
+local ScrollFrame = Instance.new("ScrollingFrame")
+ScrollFrame.Name = "ScrollFrame"
+ScrollFrame.Size = UDim2.new(1, -20, 1, -65)
+ScrollFrame.Position = UDim2.new(0, 10, 0, 55)
+ScrollFrame.BackgroundTransparency = 1
+ScrollFrame.BorderSizePixel = 0
+ScrollFrame.ScrollBarThickness = 4
+ScrollFrame.ScrollBarImageColor3 = Color3.fromRGB(130, 90, 230)
+ScrollFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+ScrollFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+ScrollFrame.Parent = MainFrame
+
+local Layout = Instance.new("UIListLayout")
+Layout.Padding = UDim.new(0, 8)
+Layout.SortOrder = Enum.SortOrder.LayoutOrder
+Layout.Parent = ScrollFrame
+
+-- Toggles creator
+local function makeToggle(name, labelText, defaultVal, callback)
+    local Frame = Instance.new("Frame")
+    Frame.Name = name .. "_Frame"
+    Frame.Size = UDim2.new(1, 0, 0, 40)
+    Frame.BackgroundColor3 = Color3.fromRGB(25, 25, 32)
+    Frame.BorderSizePixel = 0
+    Frame.Parent = ScrollFrame
+    
+    local Corner = Instance.new("UICorner")
+    Corner.CornerRadius = UDim.new(0, 6)
+    Corner.Parent = Frame
+    
+    local Label = Instance.new("TextLabel")
+    Label.Size = UDim2.new(0.7, 0, 1, 0)
+    Label.Position = UDim2.new(0, 10, 0, 0)
+    Label.BackgroundTransparency = 1
+    Label.Text = labelText
+    Label.TextColor3 = Color3.fromRGB(220, 220, 230)
+    Label.TextSize = 13
+    Label.Font = Enum.Font.GothamMedium
+    Label.TextXAlignment = Enum.TextXAlignment.Left
+    Label.Parent = Frame
+    
+    local Button = Instance.new("TextButton")
+    Button.Size = UDim2.new(0.2, 0, 0.6, 0)
+    Button.Position = UDim2.new(0.75, 0, 0.2, 0)
+    Button.BackgroundColor3 = defaultVal and Color3.fromRGB(46, 204, 113) or Color3.fromRGB(231, 76, 60)
+    Button.Text = defaultVal and "ON" or "OFF"
+    Button.TextColor3 = Color3.fromRGB(255, 255, 255)
+    Button.Font = Enum.Font.GothamBold
+    Button.TextSize = 11
+    Button.Parent = Frame
+    
+    local BtnCorner = Instance.new("UICorner")
+    BtnCorner.CornerRadius = UDim.new(0, 4)
+    BtnCorner.Parent = Button
+    
+    local active = defaultVal
+    Button.MouseButton1Click:Connect(function()
+        active = not active
+        Button.Text = active and "ON" or "OFF"
+        TweenService:Create(Button, TweenInfo.new(0.2), {
+            BackgroundColor3 = active and Color3.fromRGB(46, 204, 113) or Color3.fromRGB(231, 76, 60)
+        }):Play()
+        callback(active)
+    end)
+    
+    return Frame
+end
+
+-- Button creator
+local function makeButton(name, labelText, buttonText, callback)
+    local Frame = Instance.new("Frame")
+    Frame.Name = name .. "_Frame"
+    Frame.Size = UDim2.new(1, 0, 0, 40)
+    Frame.BackgroundColor3 = Color3.fromRGB(25, 25, 32)
+    Frame.BorderSizePixel = 0
+    Frame.Parent = ScrollFrame
+    
+    local Corner = Instance.new("UICorner")
+    Corner.CornerRadius = UDim.new(0, 6)
+    Corner.Parent = Frame
+    
+    local Label = Instance.new("TextLabel")
+    Label.Size = UDim2.new(0.7, 0, 1, 0)
+    Label.Position = UDim2.new(0, 10, 0, 0)
+    Label.BackgroundTransparency = 1
+    Label.Text = labelText
+    Label.TextColor3 = Color3.fromRGB(220, 220, 230)
+    Label.TextSize = 13
+    Label.Font = Enum.Font.GothamMedium
+    Label.TextXAlignment = Enum.TextXAlignment.Left
+    Label.Parent = Frame
+    
+    local Button = Instance.new("TextButton")
+    Button.Size = UDim2.new(0.2, 0, 0.6, 0)
+    Button.Position = UDim2.new(0.75, 0, 0.2, 0)
+    Button.BackgroundColor3 = Color3.fromRGB(130, 90, 230)
+    Button.Text = buttonText
+    Button.TextColor3 = Color3.fromRGB(255, 255, 255)
+    Button.Font = Enum.Font.GothamBold
+    Button.TextSize = 11
+    Button.Parent = Frame
+    
+    local BtnCorner = Instance.new("UICorner")
+    BtnCorner.CornerRadius = UDim.new(0, 4)
+    BtnCorner.Parent = Button
+    
+    Button.MouseButton1Click:Connect(callback)
+    
+    return Frame, Label
+end
+
+-- Slider creator
+local function makeSlider(name, labelText, minVal, maxVal, defaultVal, callback)
+    local Frame = Instance.new("Frame")
+    Frame.Name = name .. "_Frame"
+    Frame.Size = UDim2.new(1, 0, 0, 50)
+    Frame.BackgroundColor3 = Color3.fromRGB(25, 25, 32)
+    Frame.BorderSizePixel = 0
+    Frame.Parent = ScrollFrame
+    
+    local Corner = Instance.new("UICorner")
+    Corner.CornerRadius = UDim.new(0, 6)
+    Corner.Parent = Frame
+    
+    local Label = Instance.new("TextLabel")
+    Label.Size = UDim2.new(0.7, 0, 0.5, 0)
+    Label.Position = UDim2.new(0, 10, 0, 3)
+    Label.BackgroundTransparency = 1
+    Label.Text = labelText
+    Label.TextColor3 = Color3.fromRGB(220, 220, 230)
+    Label.TextSize = 13
+    Label.Font = Enum.Font.GothamMedium
+    Label.TextXAlignment = Enum.TextXAlignment.Left
+    Label.Parent = Frame
+    
+    local ValLabel = Instance.new("TextLabel")
+    ValLabel.Size = UDim2.new(0.25, 0, 0.5, 0)
+    ValLabel.Position = UDim2.new(0.7, 0, 0, 3)
+    ValLabel.BackgroundTransparency = 1
+    ValLabel.Text = tostring(defaultVal)
+    ValLabel.TextColor3 = Color3.fromRGB(150, 150, 180)
+    ValLabel.TextSize = 12
+    ValLabel.Font = Enum.Font.GothamBold
+    ValLabel.TextXAlignment = Enum.TextXAlignment.Right
+    ValLabel.Parent = Frame
+    
+    local SliderBar = Instance.new("Frame")
+    SliderBar.Size = UDim2.new(1, -20, 0, 5)
+    SliderBar.Position = UDim2.new(0, 10, 0.7, 0)
+    SliderBar.BackgroundColor3 = Color3.fromRGB(15, 15, 20)
+    SliderBar.BorderSizePixel = 0
+    SliderBar.Parent = Frame
+    
+    local SliderBarCorner = Instance.new("UICorner")
+    SliderBarCorner.CornerRadius = UDim.new(0, 3)
+    SliderBarCorner.Parent = SliderBar
+    
+    local Fill = Instance.new("Frame")
+    local pct = (defaultVal - minVal) / (maxVal - minVal)
+    Fill.Size = UDim2.new(pct, 0, 1, 0)
+    Fill.BackgroundColor3 = Color3.fromRGB(130, 90, 230)
+    Fill.BorderSizePixel = 0
+    Fill.Parent = SliderBar
+    
+    local FillCorner = Instance.new("UICorner")
+    FillCorner.CornerRadius = UDim.new(0, 3)
+    FillCorner.Parent = Fill
+    
+    local Trigger = Instance.new("TextButton")
+    Trigger.Size = UDim2.new(1, 0, 1, 0)
+    Trigger.BackgroundTransparency = 1
+    Trigger.Text = ""
+    Trigger.Parent = SliderBar
+    
+    local function updateSlider(input)
+        local x = math.clamp((input.Position.X - SliderBar.AbsolutePosition.X) / SliderBar.AbsoluteSize.X, 0, 1)
+        Fill.Size = UDim2.new(x, 0, 1, 0)
+        local val = minVal + x * (maxVal - minVal)
+        if minVal >= 1 then
+            val = math.floor(val)
+        else
+            val = tonumber(string.format("%.2f", val))
+        end
+        ValLabel.Text = tostring(val)
+        callback(val)
+    end
+    
+    local activeDrag = false
+    Trigger.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            activeDrag = true
+            updateSlider(input)
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if activeDrag and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            updateSlider(input)
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            activeDrag = false
+        end
+    end)
+    
+    return Frame
+end
+
+-- Initialize Controls
+makeToggle("KillAura", "Kill Aura (Auto Attack)", false, function(state)
+    KillAuraActive = state
+end)
+
+makeSlider("AuraRange", "Attack Range (Studs)", 10, 500, 150, function(val)
+    KillAuraRange = val
+end)
+
+makeSlider("AuraDelay", "Aura Speed Delay (Secs)", 0.01, 0.5, 0.05, function(val)
+    KillAuraDelay = val
+end)
+
+makeSlider("AuraHits", "Hits Per Cycle", 1, 5, 1, function(val)
+    KillAuraHits = val
+end)
+
+makeToggle("SpeedBoost", "Walkspeed Booster", false, function(state)
+    SpeedBoostActive = state
+    updateWalkspeedState()
+end)
+
+makeSlider("SpeedSlider", "Target Speed Value", 16, 150, 32, function(val)
+    TargetSpeed = val
+    updateWalkspeedState()
+end)
+
+makeToggle("InfJump", "Infinite Jump Hack", false, function(state)
+    InfiniteJumpActive = state
+end)
+
+local massButton, massLabel
+massButton, massLabel = makeButton("SpamAll", "Instantly Hit Everyone", "RUN", function()
+    local char = LocalPlayer.Character
+    if not char or not char:FindFirstChild("HumanoidRootPart") then return end
+    local myHrp = char.HumanoidRootPart
+    
+    local targetList = {}
+    for _, other in ipairs(CollectionService:GetTagged("Character")) do
+        if other ~= char and other:FindFirstChild("Humanoid") and other.Humanoid.Health > 0 and other:FindFirstChild("HumanoidRootPart") then
+            if other:GetAttribute("Deployed") and not other:GetAttribute("M1Immunity") then
+                table.insert(targetList, other)
+            end
+        end
+    end
+    
+    if #targetList > 0 then
+        massLabel.Text = "Spamming..."
+        
+        -- Save original position and velocity
+        local originalCFrame = myHrp.CFrame
+        local originalVelocity = myHrp.AssemblyLinearVelocity
+        local originalAngular = myHrp.AssemblyAngularVelocity
+        
+        task.spawn(function()
+            for _, target in ipairs(targetList) do
+                if not (char and char.Parent and char:FindFirstChild("Humanoid") and char.Humanoid.Health > 0) then
+                    break
+                end
+                local targetHrp = target:FindFirstChild("HumanoidRootPart")
+                if targetHrp and target.Humanoid.Health > 0 then
+                    -- Teleport behind target (3.5 studs back, 1 stud up)
+                    local targetPos = targetHrp.Position
+                    local behindPos = targetPos - targetHrp.CFrame.LookVector * 3.5 + Vector3.new(0, 1, 0)
+                    
+                    myHrp.CFrame = CFrame.lookAt(behindPos, targetPos)
+                    myHrp.AssemblyLinearVelocity = Vector3.zero
+                    myHrp.AssemblyAngularVelocity = Vector3.zero
+                    
+                    -- Wait for replication (about 3-4 physics frames)
+                    task.wait(0.06)
+                    
+                    -- Attack target 3 times
+                    for hitIndex = 1, 3 do
+                        attackTargets({target})
+                        task.wait(0.02)
+                    end
+                end
+            end
+            
+            -- Teleport back to start point safely
+            if char and char.Parent and char:FindFirstChild("HumanoidRootPart") then
+                myHrp.CFrame = originalCFrame
+                myHrp.AssemblyLinearVelocity = originalVelocity
+                myHrp.AssemblyAngularVelocity = originalAngular
+            end
+            
+            massLabel.Text = "Instantly Hit Everyone"
+            print("Mass TP hit completed on " .. #targetList .. " targets!")
+        end)
+    end
+end)
+
+makeButton("TPTarget", "Teleport Behind Closest Player", "TP", function()
+    local char = LocalPlayer.Character
+    if char and char:FindFirstChild("HumanoidRootPart") then
+        local myHrp = char.HumanoidRootPart
+        local closestTarget = nil
+        local minDist = math.huge
+        for _, other in ipairs(CollectionService:GetTagged("Character")) do
+            if other ~= char and other:FindFirstChild("Humanoid") and other.Humanoid.Health > 0 and other:FindFirstChild("HumanoidRootPart") then
+                if other:GetAttribute("Deployed") then
+                    local dist = (other.HumanoidRootPart.Position - myHrp.Position).Magnitude
+                    if dist < minDist then
+                        minDist = dist
+                        closestTarget = other
+                    end
+                end
+            end
+        end
+        if closestTarget then
+            local targetHrp = closestTarget.HumanoidRootPart
+            local targetPos = targetHrp.Position
+            local behindPos = targetPos - targetHrp.CFrame.LookVector * 3.5 + Vector3.new(0, 1, 0)
+            
+            myHrp.CFrame = CFrame.lookAt(behindPos, targetPos)
+            myHrp.AssemblyLinearVelocity = Vector3.zero
+            myHrp.AssemblyAngularVelocity = Vector3.zero
+            print("Teleported behind " .. closestTarget.Name)
+        end
+    end
+end)
+
+-- Main loop for Kill Aura
+task.spawn(function()
+    while true do
+        task.wait(KillAuraDelay)
+        if KillAuraActive then
+            local myChar = LocalPlayer.Character
+            if myChar and myChar:FindFirstChild("HumanoidRootPart") then
+                local myHrp = myChar.HumanoidRootPart
+                local targets = {}
+                for _, other in ipairs(CollectionService:GetTagged("Character")) do
+                    if other ~= myChar and other:FindFirstChild("Humanoid") and other.Humanoid.Health > 0 and other:FindFirstChild("HumanoidRootPart") then
+                        if other:GetAttribute("Deployed") and not other:GetAttribute("M1Immunity") then
+                            local dist = (other.HumanoidRootPart.Position - myHrp.Position).Magnitude
+                            if dist <= KillAuraRange then
+                                table.insert(targets, other)
+                            end
+                        end
+                    end
+                end
+                
+                if #targets > 0 then
+                    -- Attack targets the specified number of times per cycle
+                    for i = 1, KillAuraHits do
+                        attackTargets(targets)
+                        if KillAuraHits > 1 then task.wait(0.01) end
+                    end
+                end
+            end
+        end
+    end
+end)
+
+-- Infinite Jump Hook
+UserInputService.JumpRequest:Connect(function()
+    if InfiniteJumpActive then
+        local myChar = LocalPlayer.Character
+        if myChar and myChar:FindFirstChild("Humanoid") then
+            myChar.Humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+        end
+    end
+end)
+
+-- Heartbeat loop to reinforce walkspeed state just in case of spawn changes
+RunService.Heartbeat:Connect(function()
+    if SpeedBoostActive then
+        local char = LocalPlayer.Character
+        local humanoid = char and char:FindFirstChild("Humanoid")
+        if humanoid and humanoid.WalkSpeed ~= TargetSpeed then
+            humanoid.WalkSpeed = TargetSpeed
+        end
+    end
+end)
+
+print("Cobalt Hub V3 fully loaded! Parented under PlayerGui. Press RightControl to toggle visibility.")
